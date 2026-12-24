@@ -692,6 +692,7 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 	convertedMessages := make([]*bridgev2.BackfillMessage, 0, len(messages))
 	var mediaRequests []*wadb.MediaRequest
 	dups := make(exmaps.Set[networkid.MessageID])
+	batchIDs := historyMessageIDs(messages)
 	for i, msg := range messages {
 		evt, err := cli.ParseWebMessage(portalJID, msg)
 		if err != nil {
@@ -714,6 +715,9 @@ func (wa *WhatsAppClient) convertHistorySyncMessages(
 			if msgType == "ignore" || strings.HasPrefix(msgType, "unknown_protocol_") {
 				continue
 			}
+		}
+		if isRedundantMediaCopy(evt.Message, batchIDs) {
+			continue
 		}
 		if !wa.ensureAltJIDs(ctx, &evt.Info.MessageSource, false) {
 			return nil, fmt.Errorf("failed to ensure alt JIDs for message %s", evt.Info.ID)
