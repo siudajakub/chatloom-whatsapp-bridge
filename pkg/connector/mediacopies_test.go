@@ -23,6 +23,8 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waWeb"
 	"google.golang.org/protobuf/proto"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/event"
 )
 
 func linkedCopy(assocType waE2E.MessageAssociation_AssociationType, parent string) *waE2E.Message {
@@ -55,5 +57,19 @@ func TestRedundantMediaCopies(t *testing.T) {
 				t.Fatalf("got %v, want %v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestOnlyMediaReplacesTheFirstCopy(t *testing.T) {
+	converted := func(kind event.MessageType) *bridgev2.ConvertedMessage {
+		return &bridgev2.ConvertedMessage{Parts: []*bridgev2.ConvertedMessagePart{
+			{Content: &event.MessageEventContent{MsgType: kind}},
+		}}
+	}
+	if !hasMedia(converted(event.MsgImage)) || !hasMedia(converted(event.MsgVideo)) {
+		t.Fatal("a downloaded copy replaces the first one")
+	}
+	if hasMedia(converted(event.MsgNotice)) || hasMedia(&bridgev2.ConvertedMessage{}) {
+		t.Fatal("a failed copy does not")
 	}
 }

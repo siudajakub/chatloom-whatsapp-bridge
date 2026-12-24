@@ -106,6 +106,7 @@ type WAMessageEvent struct {
 	parsedMessageType             string
 	isUndecryptableUpsertSubEvent bool
 	dontRenderEdited              bool
+	mediaCopyRank                 int
 	postHandle                    func()
 }
 
@@ -202,6 +203,12 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 		if slices.Contains(meta.Edits, evt.Info.ID) {
 			return nil, fmt.Errorf("%w: edit already handled", bridgev2.ErrIgnoringRemoteEvent)
 		}
+		if evt.mediaCopyRank > 0 {
+			if evt.mediaCopyRank < meta.MediaCopyRank {
+				return nil, fmt.Errorf("%w: a better copy is already shown", bridgev2.ErrIgnoringRemoteEvent)
+			}
+			meta.MediaCopyRank = evt.mediaCopyRank
+		}
 		meta.Edits = append(meta.Edits, evt.Info.ID)
 		previouslyConvertedPart = evt.wa.Main.GetMediaEditCache(portal, targetMessage)
 		if previouslyConvertedPart == nil && needsPreviousEditPart(editedMsg) {
@@ -234,6 +241,10 @@ func (evt *WAMessageEvent) ConvertEdit(ctx context.Context, portal *bridgev2.Por
 	cm := evt.wa.Main.MsgConv.ToMatrix(
 		ctx, portal, evt.wa.Client, intent, editedMsg, evt.MsgEvent.RawMessage, &evt.Info, evt.isViewOnce(), false, previouslyConvertedPart,
 	)
+	if evt.mediaCopyRank > 0 && !hasMedia(cm) {
+		// Too large or no longer there: the first version stays.
+		return nil, fmt.Errorf("%w: the better copy could not be bridged", bridgev2.ErrIgnoringRemoteEvent)
+	}
 	evt.addMuseProfile(portal, cm)
 	if evt.isUndecryptableUpsertSubEvent && isFailedMedia(cm) {
 		evt.postHandle = func() {

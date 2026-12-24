@@ -19,19 +19,38 @@ package connector
 import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/proto/waWeb"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/event"
 )
 
 // WhatsApp sends a photo or video first in standard quality and then, as
 // linked messages, further copies of the same picture.
 
-// isBetterMediaCopy tells whether the linked message replaces the first one.
-func isBetterMediaCopy(assocType waE2E.MessageAssociation_AssociationType) bool {
+// mediaCopyRank orders the copies that replace the first message; the one with
+// the highest rank is shown. Zero is any other message.
+func mediaCopyRank(assocType waE2E.MessageAssociation_AssociationType) int {
 	switch assocType {
 	case waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD,
-		waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD,
-		waE2E.MessageAssociation_STREAMED_HD_VIDEO_DUAL_UPLOAD,
-		waE2E.MessageAssociation_ORIGINAL_VIDEO_DUAL_UPLOAD,
+		waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD:
+		return 1
+	case waE2E.MessageAssociation_STREAMED_HD_VIDEO_DUAL_UPLOAD:
+		return 2
+	case waE2E.MessageAssociation_ORIGINAL_VIDEO_DUAL_UPLOAD,
 		waE2E.MessageAssociation_ORIGINAL_IMAGE_DUAL_UPLOAD:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// hasMedia tells whether a converted copy is a picture or video, not the notice
+// that stands in for one that could not be downloaded or uploaded.
+func hasMedia(converted *bridgev2.ConvertedMessage) bool {
+	if len(converted.Parts) == 0 || converted.Parts[0].Content == nil {
+		return false
+	}
+	switch converted.Parts[0].Content.MsgType {
+	case event.MsgImage, event.MsgVideo:
 		return true
 	default:
 		return false
@@ -63,7 +82,7 @@ func historyMessageIDs(messages []*waWeb.WebMessageInfo) map[string]struct{} {
 func isRedundantMediaCopy(message *waE2E.Message, historyIDs map[string]struct{}) bool {
 	association := message.GetMessageContextInfo().GetMessageAssociation()
 	assocType := association.GetAssociationType()
-	if !isBetterMediaCopy(assocType) && !isAlternativeMediaCopy(assocType) {
+	if mediaCopyRank(assocType) == 0 && !isAlternativeMediaCopy(assocType) {
 		return false
 	}
 	_, hasParent := historyIDs[association.GetParentMessageKey().GetID()]

@@ -378,8 +378,9 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 	}
 
 	dontRenderEdited := false
+	copyRank := 0
 	messageAssoc := evt.Message.GetMessageContextInfo().GetMessageAssociation()
-	if assocType := messageAssoc.GetAssociationType(); isBetterMediaCopy(assocType) {
+	if assocType := messageAssoc.GetAssociationType(); mediaCopyRank(assocType) > 0 {
 		parentKey := messageAssoc.GetParentMessageKey()
 		protocolMsg, shouldHideEdit := makeHDMediaReplacementEdit(evt.Message, parentKey)
 		if protocolMsg.GetEditedMessage() == nil {
@@ -391,6 +392,7 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 			return
 		}
 		dontRenderEdited = shouldHideEdit
+		copyRank = mediaCopyRank(assocType)
 		wa.UserLogin.Log.Debug().
 			Str("message_id", evt.Info.ID).
 			Str("parent_id", parentKey.GetID()).
@@ -427,6 +429,7 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 
 		parsedMessageType: parsedMessageType,
 		dontRenderEdited:  dontRenderEdited,
+		mediaCopyRank:     copyRank,
 	}
 	if evt.UnavailableRequestID != "" {
 		wa.UserLogin.Log.Debug().
