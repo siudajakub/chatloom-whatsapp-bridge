@@ -94,9 +94,17 @@ func (wa *WhatsAppClient) handleWAEvent(rawEvt any) (success bool) {
 		success = wa.handleWAUndecryptableMessage(ctx, evt)
 
 	case *events.CallOffer:
-		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, "", evt.Timestamp)
+		var media string
+		if evt.Data != nil {
+			if _, ok := evt.Data.GetOptionalChildByTag("video"); ok {
+				media = "video"
+			} else if _, ok := evt.Data.GetOptionalChildByTag("audio"); ok {
+				media = "audio"
+			}
+		}
+		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, media, evt.Timestamp)
 	case *events.CallOfferNotice:
-		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, evt.Type, evt.Timestamp)
+		success = wa.handleWACallStart(ctx, evt.GroupJID, evt.CallCreator, evt.CallCreatorAlt, evt.CallID, evt.Media, evt.Timestamp)
 	case *events.CallTerminate, *events.CallRelayLatency, *events.CallAccept, *events.UnknownCallEvent:
 		// ignore
 	case *events.IdentityChange:
@@ -370,8 +378,9 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 	}
 
 	dontRenderEdited := false
+	copyRank := 0
 	messageAssoc := evt.Message.GetMessageContextInfo().GetMessageAssociation()
-	if assocType := messageAssoc.GetAssociationType(); assocType == waE2E.MessageAssociation_HD_IMAGE_DUAL_UPLOAD || assocType == waE2E.MessageAssociation_HD_VIDEO_DUAL_UPLOAD {
+	if assocType := messageAssoc.GetAssociationType(); mediaCopyRank(assocType) > 0 {
 		parentKey := messageAssoc.GetParentMessageKey()
 		protocolMsg, shouldHideEdit := makeHDMediaReplacementEdit(evt.Message, parentKey)
 		if protocolMsg.GetEditedMessage() == nil {
@@ -383,6 +392,7 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 			return
 		}
 		dontRenderEdited = shouldHideEdit
+		copyRank = mediaCopyRank(assocType)
 		wa.UserLogin.Log.Debug().
 			Str("message_id", evt.Info.ID).
 			Str("parent_id", parentKey.GetID()).
@@ -393,6 +403,13 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 			ProtocolMessage: protocolMsg,
 		}
 		parsedMessageType = getMessageType(evt.Message)
+	} else if isAlternativeMediaCopy(assocType) {
+		wa.UserLogin.Log.Debug().
+			Str("message_id", evt.Info.ID).
+			Str("parent_id", messageAssoc.GetParentMessageKey().GetID()).
+			Stringer("assoc_type", assocType).
+			Msg("Ignoring the same video in another codec")
+		return
 	} else if assocType == waE2E.MessageAssociation_MOTION_PHOTO {
 		//evt.Message = evt.Message.GetAssociatedChildMessage().GetMessage()
 		wa.UserLogin.Log.Debug().
@@ -412,6 +429,7 @@ func (wa *WhatsAppClient) handleWAMessage(ctx context.Context, evt *events.Messa
 
 		parsedMessageType: parsedMessageType,
 		dontRenderEdited:  dontRenderEdited,
+		mediaCopyRank:     copyRank,
 	}
 	if evt.UnavailableRequestID != "" {
 		wa.UserLogin.Log.Debug().
@@ -667,8 +685,18 @@ func (wa *WhatsAppClient) handleWACallStart(ctx context.Context, group, sender, 
 
 func convertCallStart(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, callType string) (*bridgev2.ConvertedMessage, error) {
 	text := "Incoming call. Use the WhatsApp app to answer."
-	if callType != "" {
+	fields := map[string]any{"status": "incoming", "direction": "incoming"}
+	switch callType {
+	case "audio", "video":
 		text = fmt.Sprintf("Incoming %s call. Use the WhatsApp app to answer.", callType)
+	default:
+		callType = ""
+	}
+	if callType == "audio" {
+		callType = "voice"
+	}
+	if callType != "" {
+		fields["call_type"] = callType
 	}
 	return &bridgev2.ConvertedMessage{
 		Parts: []*bridgev2.ConvertedMessagePart{{
@@ -681,6 +709,7 @@ func convertCallStart(ctx context.Context, portal *bridgev2.Portal, intent bridg
 					CallType: event.BeeperActionMessageCallType(callType),
 				},
 			},
+			Extra: map[string]any{"com.chatloom.call": fields},
 		}},
 	}, nil
 }

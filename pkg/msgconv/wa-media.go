@@ -17,10 +17,12 @@
 package msgconv
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
 	"io"
 	"net/http"
 	"os"
@@ -71,6 +73,9 @@ func (mc *MessageConverter) convertMediaMessage(
 		mc.parseFormatting(preparedMedia.MessageEventContent, false, false)
 	}
 	contextInfo = preparedMedia.ContextInfo
+	if !isViewOnce {
+		preparedMedia.embeddedThumbnail, preparedMedia.embeddedThumbnailInfo = getEmbeddedVideoThumbnail(ctx, msg)
+	}
 	if cachedPart != nil && msg.GetDirectPath() == "" {
 		cachedPart.Content.Body = preparedMedia.Body
 		cachedPart.Content.Format = preparedMedia.Format
@@ -207,6 +212,10 @@ type PreparedMedia struct {
 	MentionedJID               []string           `json:"mentioned_jid,omitempty"` // only for failed media
 	TypeDescription            string             `json:"type_description"`
 	ContextInfo                *waE2E.ContextInfo `json:"-"`
+
+	// Preview embedded in the WhatsApp message. Deliberately not serialized, so media retries don't have it.
+	embeddedThumbnail     []byte
+	embeddedThumbnailInfo *event.FileInfo
 }
 
 func (pm *PreparedMedia) FillFileName() *PreparedMedia {
@@ -338,6 +347,35 @@ func prepareMediaMessage(rawMsg MediaMessage) *PreparedMedia {
 	return data
 }
 
+const maxEmbeddedThumbnailSize = 256 * 1024
+
+// getEmbeddedVideoThumbnail returns the JPEG preview that WhatsApp includes in video messages.
+// Other media types are ignored on purpose: clients can display the original image instead,
+// and the embedded preview is tiny. Callers must not use this for view-once messages.
+func getEmbeddedVideoThumbnail(ctx context.Context, msg MediaMessage) ([]byte, *event.FileInfo) {
+	video, ok := msg.(*waE2E.VideoMessage)
+	if !ok || len(video.GetJPEGThumbnail()) == 0 {
+		return nil, nil
+	}
+	thumbnail := video.GetJPEGThumbnail()
+	if len(thumbnail) > maxEmbeddedThumbnailSize {
+		zerolog.Ctx(ctx).Debug().Int("size", len(thumbnail)).Msg("Ignoring oversized embedded video thumbnail")
+		return nil, nil
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(thumbnail))
+	if err != nil {
+		zerolog.Ctx(ctx).Debug().Err(err).Msg("Ignoring invalid embedded video thumbnail")
+		return nil, nil
+	}
+	// Uploading to an encrypted room encrypts the data in place, so don't share the slice with the message.
+	return bytes.Clone(thumbnail), &event.FileInfo{
+		MimeType: "image/jpeg",
+		Size:     len(thumbnail),
+		Width:    cfg.Width,
+		Height:   cfg.Height,
+	}
+}
+
 // TODO read this from config?
 const uploadFileThreshold = 5 * 1024 * 1024
 
@@ -432,6 +470,9 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 			return fmt.Errorf("%w: %w", bridgev2.ErrMediaReuploadFailed, err)
 		}
 	}
+	if thumbnailData == nil || thumbnailInfo == nil {
+		thumbnailData, thumbnailInfo = part.embeddedThumbnail, part.embeddedThumbnailInfo
+	}
 	if thumbnailData != nil && thumbnailInfo != nil {
 		var err error
 		part.Info.ThumbnailURL, part.Info.ThumbnailFile, err = intent.UploadMedia(
@@ -443,6 +484,8 @@ func (mc *MessageConverter) reuploadWhatsAppAttachment(
 		)
 		if err != nil {
 			zerolog.Ctx(ctx).Err(err).Msg("Failed to reupload thumbnail")
+			// Encrypted uploads may return the file info even on failure, don't send it without a URL.
+			part.Info.ThumbnailURL, part.Info.ThumbnailFile = "", nil
 		} else {
 			part.Info.ThumbnailInfo = thumbnailInfo
 		}

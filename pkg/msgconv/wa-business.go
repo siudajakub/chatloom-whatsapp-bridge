@@ -49,25 +49,24 @@ func (mc *MessageConverter) convertTemplateMessage(ctx context.Context, info *ty
 		}, tplMsg.GetContextInfo()
 	}
 	content := tpl.GetHydratedContentText()
+	var actions []businessURLAction
+	var unsupported []string
 	if buttons := tpl.GetHydratedButtons(); len(buttons) > 0 {
-		addButtonText := false
-		descriptions := make([]string, len(buttons))
-		for i, rawButton := range buttons {
+		for _, rawButton := range buttons {
 			switch button := rawButton.GetHydratedButton().(type) {
 			case *waE2E.HydratedTemplateButton_QuickReplyButton:
-				descriptions[i] = fmt.Sprintf("<%s>", button.QuickReplyButton.GetDisplayText())
-				addButtonText = true
+				unsupported = append(unsupported, businessButtonDescription(button.QuickReplyButton.GetDisplayText()))
 			case *waE2E.HydratedTemplateButton_UrlButton:
-				descriptions[i] = fmt.Sprintf("[%s](%s)", button.UrlButton.GetDisplayText(), button.UrlButton.GetURL())
+				if !addBusinessURLAction(&actions, button.UrlButton.GetDisplayText(), button.UrlButton.GetURL()) {
+					unsupported = append(unsupported, businessButtonDescription(button.UrlButton.GetDisplayText()))
+				}
 			case *waE2E.HydratedTemplateButton_CallButton:
-				descriptions[i] = fmt.Sprintf("[%s](tel:%s)", button.CallButton.GetDisplayText(), button.CallButton.GetPhoneNumber())
+				// Keep the upstream phone-link fallback; v1 only advertises HTTP(S) actions.
+				content = strings.TrimSpace(fmt.Sprintf("%s\n\n[%s](tel:%s)", content, button.CallButton.GetDisplayText(), button.CallButton.GetPhoneNumber()))
+			default:
+				unsupported = append(unsupported, businessButtonDescription("Unsupported button"))
 			}
 		}
-		description := strings.Join(descriptions, " - ")
-		if addButtonText {
-			description += "\nUse the WhatsApp app to click buttons"
-		}
-		content = strings.TrimSpace(fmt.Sprintf("%s\n\n%s", content, description))
 	}
 	if footer := tpl.GetHydratedFooterText(); footer != "" {
 		content = strings.TrimSpace(fmt.Sprintf("%s\n\n%s", content, footer))
@@ -87,9 +86,10 @@ func (mc *MessageConverter) convertTemplateMessage(ctx context.Context, info *ty
 		content = fmt.Sprintf("%s\n\n%s", title.HydratedTitleText, content)
 	}
 
-	converted := mc.postProcessBusinessMessage(content, convertedTitle)
-	converted.Extra["fi.mau.whatsapp.hydrated_template_id"] = tpl.GetTemplateID()
-	converted.Extra["fi.mau.whatsapp.business_message_type"] = "template"
+	converted := mc.postProcessBusinessActions(content, convertedTitle, actions, unsupported, map[string]any{
+		"fi.mau.whatsapp.hydrated_template_id":  tpl.GetTemplateID(),
+		"fi.mau.whatsapp.business_message_type": "template",
+	})
 	return converted, tplMsg.GetContextInfo()
 }
 
@@ -111,43 +111,38 @@ func (mc *MessageConverter) convertTemplateButtonReplyMessage(ctx context.Contex
 
 type nativeFlowButtonParams struct {
 	DisplayText string `json:"display_text"`
-	URL         string `json:"url"`
 	PhoneNumber string `json:"phone_number"`
 	CopyCode    string `json:"copy_code"`
 }
 
 func (mc *MessageConverter) convertInteractiveMessage(ctx context.Context, info *types.MessageInfo, msg *waE2E.InteractiveMessage) (*bridgev2.ConvertedMessagePart, *waE2E.ContextInfo) {
 	content := msg.GetBody().GetText()
+	var actions []businessURLAction
+	var unsupported []string
 	switch interactive := msg.GetInteractiveMessage().(type) {
 	case *waE2E.InteractiveMessage_ShopStorefrontMessage:
 		content = fmt.Sprintf("%s\n\nUnsupported shop storefront message", content)
 	case *waE2E.InteractiveMessage_CollectionMessage_:
 		// There doesn't seem to be much content here, maybe it's just meant to show the body/header/footer?
 	case *waE2E.InteractiveMessage_NativeFlowMessage_:
-		if buttons := interactive.NativeFlowMessage.GetButtons(); len(buttons) > 0 {
-			addButtonText := false
-			descriptions := make([]string, len(buttons))
-			for i, button := range buttons {
-				var params nativeFlowButtonParams
-				_ = json.Unmarshal([]byte(button.GetButtonParamsJSON()), &params)
-				switch {
-				case button.GetName() == "cta_url" && params.URL != "" && params.DisplayText != "":
-					descriptions[i] = fmt.Sprintf("[%s](%s)", params.DisplayText, params.URL)
-				case button.GetName() == "cta_call" && params.PhoneNumber != "" && params.DisplayText != "":
-					descriptions[i] = fmt.Sprintf("[%s](tel:%s)", params.DisplayText, params.PhoneNumber)
-				case button.GetName() == "cta_copy" && params.CopyCode != "" && params.DisplayText != "":
-					descriptions[i] = fmt.Sprintf("%s: `%s`", params.DisplayText, params.CopyCode)
-				case params.DisplayText != "":
-					descriptions[i] = fmt.Sprintf("<%s>", params.DisplayText)
-					addButtonText = true
-				default:
-					descriptions[i] = fmt.Sprintf("<%s>", button.GetName())
-					addButtonText = true
-				}
+		for _, button := range interactive.NativeFlowMessage.GetButtons() {
+			if addNativeFlowURLAction(&actions, button) {
+				continue
 			}
-			content = fmt.Sprintf("%s\n\n%s", content, strings.Join(descriptions, " - "))
-			if addButtonText {
-				content += "\nUse the WhatsApp app to click buttons"
+			var params nativeFlowButtonParams
+			if len(button.GetButtonParamsJSON()) <= maxBusinessPayload {
+				_ = json.Unmarshal([]byte(button.GetButtonParamsJSON()), &params)
+			}
+			switch {
+			case button.GetName() == "cta_call" && params.PhoneNumber != "" && params.DisplayText != "":
+				content = strings.TrimSpace(fmt.Sprintf("%s\n\n[%s](tel:%s)", content, params.DisplayText, params.PhoneNumber))
+			case button.GetName() == "cta_copy" && params.CopyCode != "" && params.DisplayText != "":
+				content = strings.TrimSpace(fmt.Sprintf("%s\n\n%s: `%s`", content, params.DisplayText, params.CopyCode))
+			case button.GetName() != "cta_url" && params.DisplayText != "":
+				unsupported = append(unsupported, businessButtonDescription(params.DisplayText))
+			default:
+				// A rejected URL button shows its type, never its label or link.
+				unsupported = append(unsupported, businessButtonDescription(button.GetName()))
 			}
 		}
 	case *waE2E.InteractiveMessage_CarouselMessage_:
@@ -179,8 +174,9 @@ func (mc *MessageConverter) convertInteractiveMessage(ctx context.Context, info 
 		content = fmt.Sprintf("Unsupported thumbnail message\n\n%s", content)
 	}
 
-	converted := mc.postProcessBusinessMessage(content, convertedTitle)
-	converted.Extra["fi.mau.whatsapp.business_message_type"] = "interactive"
+	converted := mc.postProcessBusinessActions(content, convertedTitle, actions, unsupported, map[string]any{
+		"fi.mau.whatsapp.business_message_type": "interactive",
+	})
 	return converted, msg.GetContextInfo()
 }
 

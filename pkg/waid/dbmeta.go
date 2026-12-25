@@ -101,6 +101,8 @@ type MessageMetadata struct {
 	DirectMediaMeta  json.RawMessage   `json:"direct_media_meta,omitempty"`
 	IsMatrixPoll     bool              `json:"is_matrix_poll,omitzero"`
 	Edits            []types.MessageID `json:"edits,omitempty"`
+	// Quality of the linked copy shown in place of the first version.
+	MediaCopyRank int `json:"media_copy_rank,omitzero"`
 }
 
 func (mm *MessageMetadata) CopyFrom(other any) {
@@ -120,6 +122,7 @@ func (mm *MessageMetadata) CopyFrom(other any) {
 		mm.GroupInvite = otherMM.GroupInvite
 	}
 	mm.IsMatrixPoll = mm.IsMatrixPoll || otherMM.IsMatrixPoll
+	mm.MediaCopyRank = max(mm.MediaCopyRank, otherMM.MediaCopyRank)
 }
 
 type ReactionMetadata struct {
